@@ -299,10 +299,13 @@ function processOne(inDir: string, outDir: string, inFile: string, model: Model)
 }
 
 function main(): void {
-  const modelText = readFileSync(new URL('./model.json', import.meta.url), 'utf8');
+  const modelPath = process.env.MAKEFUN_BOT_DIR
+    ? join(process.env.MAKEFUN_BOT_DIR, 'model.json')
+    : new URL('./model.json', import.meta.url);
+  const modelText = readFileSync(modelPath, 'utf8');
   const model: Model = JSON.parse(modelText);
-  const inDir = process.argv[2] || '/input';
-  const outDir = process.argv[3] || '/output';
+  const inDir = process.env.MAKEFUN_INPUT_DIR ?? '/input';
+  const outDir = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
   let inFiles: string[];
   try {
     inFiles = readdirSync(inDir).filter((f) => f.endsWith('.in')).sort();
