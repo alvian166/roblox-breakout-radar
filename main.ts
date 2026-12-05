@@ -1,7 +1,7 @@
 // Undervisited Radar: rank the Roblox games most likely to break out.
 //
-// Reads one snapshot from /input/<id>.in and writes {"ranked": [...]} to
-// /output/<id>.out: the eligible games (visits < 25,000) most likely to reach
+// Reads every snapshot in /input/<id>.in and writes {"ranked": [...]} to
+// /output/<id>.out for each: the eligible games (visits < 25,000) most likely to reach
 // 100,000 total visits within 30 days, likeliest first, at most 10 of them.
 //
 // Method: a gradient-boosted tree ensemble (fitted offline on the twelve
@@ -281,13 +281,7 @@ function rank(games: Game[], model: Model): string[] {
   return order.slice(0, k).map((i) => elig[i].id);
 }
 
-function main(): void {
-  const modelText = readFileSync(new URL('./model.json', import.meta.url), 'utf8');
-  const model: Model = JSON.parse(modelText);
-  const inDir = process.argv[2] || '/input';
-  const outDir = process.argv[3] || '/output';
-  const inFile = readdirSync(inDir).find((f) => f.endsWith('.in'));
-  if (!inFile) return;
+function processOne(inDir: string, outDir: string, inFile: string, model: Model): void {
   const snap = JSON.parse(readFileSync(join(inDir, inFile), 'utf8'));
   const games: Game[] = (snap.games || []).map((g: any) => ({
     id: String(g.id),
@@ -300,9 +294,34 @@ function main(): void {
       : [0],
   }));
   const picks = rank(games, model);
-  mkdirSync(outDir, { recursive: true });
   const outName = inFile.replace(/\.in$/, '.out');
   writeFileSync(join(outDir, outName), JSON.stringify({ ranked: picks }) + '\n');
+}
+
+function main(): void {
+  const modelText = readFileSync(new URL('./model.json', import.meta.url), 'utf8');
+  const model: Model = JSON.parse(modelText);
+  const inDir = process.argv[2] || '/input';
+  const outDir = process.argv[3] || '/output';
+  let inFiles: string[];
+  try {
+    inFiles = readdirSync(inDir).filter((f) => f.endsWith('.in')).sort();
+  } catch {
+    return;
+  }
+  if (inFiles.length === 0) return;
+  try {
+    mkdirSync(outDir, { recursive: true });
+  } catch {
+    return;
+  }
+  for (const inFile of inFiles) {
+    try {
+      processOne(inDir, outDir, inFile, model);
+    } catch {
+      // A single unreadable or malformed input must not abort the batch.
+    }
+  }
 }
 
 main();
