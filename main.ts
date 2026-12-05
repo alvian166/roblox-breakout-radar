@@ -1,442 +1,308 @@
 // Undervisited Radar: rank the Roblox games most likely to break out.
 //
-// Approach (designed and fitted on the 12 public practice snapshots):
-//   A game "breaks out" when its total visits reach 100,000 within 30 days.
-//   Looking at the practice outcomes, future growth is multiplicative: most
-//   games keep roughly their current daily level, while a small class of
-//   "risers" multiplies its daily level several-fold over the month. So the
-//   program (1) scores every eligible game with a gradient-boosted tree
-//   ensemble (fitted offline, shipped as model.json) that estimates the
-//   chance the game is a riser, from trend, level, staying-power and
-//   trajectory-shape features; (2) turns that into a breakout probability
-//   with a log-normal model of the risers' growth multiplier, averaged
-//   between a global fit and a fit for the snapshot's kind of week;
-//   (3) classifies the week itself (dead / quiet / normal / viral) from how
-//   the established games are drifting, answers an empty list for dead
-//   weeks, rescales the probabilities so they sum to the expected number
-//   of breakouts for that kind of week, and (4) picks the list length that
-//   maximises the expected contest score under a seeded Monte-Carlo of the
-//   pick outcomes. Everything is deterministic: no clock, no Math.random.
+// Reads one snapshot from /input/<id>.in and writes {"ranked": [...]} to
+// /output/<id>.out: the eligible games (visits < 25,000) most likely to reach
+// 100,000 total visits within 30 days, likeliest first, at most 10 of them.
+//
+// Method: a gradient-boosted tree ensemble (fitted offline on the twelve
+// public practice snapshots, shipped as data in model.json) predicts each
+// eligible game's total visits 30 days out from trajectory features: recent
+// level, growth slopes and their smoothness, growth projections, staying
+// power (favorites share, session length) and spike traps. A residual spread
+// turns the prediction into a breakout probability. The platform-wide drift
+// of established games reveals the kind of week (dead / quiet / normal /
+// viral); a dead week is answered with an empty list. Probabilities are
+// recalibrated so their sum matches the week's expected breakout count, and
+// the list length maximises the exact expected contest score under an
+// independence model of the other games' outcomes.
 
-const fs = require("fs");
-const path = require("path");
+import { readFileSync, writeFileSync, readdirSync, mkdirSync } from 'node:fs';
+import { join } from 'node:path';
 
-// ---------- small numeric helpers ----------
-
-function medianOf(values: number[]): number {
-  const s = [...values].sort((a, b) => a - b);
-  const n = s.length;
-  if (n === 0) return 0;
-  return n % 2 === 1 ? s[(n - 1) / 2] : 0.5 * (s[n / 2 - 1] + s[n / 2]);
-}
-
-function upperMedian(values: number[]): number {
-  const s = [...values].sort((a, b) => a - b);
-  if (s.length === 0) return 0;
-  return s[Math.floor(s.length / 2)];
-}
-
-function log1p(x: number): number {
-  return Math.log(1 + x);
-}
-
-// Least-squares slope of ys against 0..n-1.
-function lineSlope(ys: number[]): number {
-  const n = ys.length;
-  if (n < 2) return 0;
-  const mx = (n - 1) / 2;
-  let my = 0;
-  for (const y of ys) my += y;
-  my /= n;
-  let num = 0;
-  let den = 0;
-  for (let i = 0; i < n; i++) {
-    num += (i - mx) * (ys[i] - my);
-    den += (i - mx) * (i - mx);
-  }
-  return den > 0 ? num / den : 0;
-}
-
-function normCdf(z: number): number {
-  // Standard normal CDF, Abramowitz & Stegun 26.2.17 polynomial (|err| < 7.5e-8).
-  const a = Math.abs(z);
-  const t = 1 / (1 + 0.2316419 * a);
-  const poly =
-    t *
-    (0.319381530 +
-      t * (-0.356563782 + t * (1.781477937 + t * (-1.821255978 + t * 1.330274429))));
-  const upperTail = 0.3989422804014327 * Math.exp(-(a * a) / 2) * poly;
-  return z >= 0 ? 1 - upperTail : upperTail;
-}
-
-// ---------- game records ----------
-
-interface GameRec {
+interface Game {
   id: string;
   visits: number;
   favorites: number;
-  sess: number;
-  age: number;
-  daily: number[]; // always length 14 after normalisation
+  avg_session_min: number;
+  days_since_release: number;
+  daily_visits: number[];
 }
 
-function normaliseGame(raw: any): GameRec {
-  let daily: number[] = Array.isArray(raw?.daily_visits)
-    ? raw.daily_visits.map((x: any) => (typeof x === "number" && isFinite(x) ? x : 0))
-    : [];
-  if (daily.length > 14) daily = daily.slice(daily.length - 14);
-  while (daily.length < 14) daily.unshift(0); // days before release read as 0
-  return {
-    id: String(raw?.id ?? ""),
-    visits: typeof raw?.visits === "number" ? raw.visits : 0,
-    favorites: typeof raw?.favorites === "number" ? raw.favorites : 0,
-    sess: typeof raw?.avg_session_min === "number" ? raw.avg_session_min : 0,
-    age: typeof raw?.days_since_release === "number" ? raw.days_since_release : 0,
-    daily,
-  };
-}
-
-// ---------- features ----------
-// Feature layout (must match the fitted model):
-//   0 log1p(level)            level = median of the last 3 daily counts
-//   1 trend13                 log-linear slope over the first 13 days
-//   2 trend5                  log-linear slope over the last 5 days
-//   3 log growth              level vs first-half median, clipped
-//   4 favorites share         favorites / visits
-//   5 session length          avg_session_min
-//   6 log age                 log1p(days_since_release)
-//   7 leading zero days       days before the first nonzero count
-//   8 jump bump               gaussian bump around a last-day jump of ~2.2x
-//   9 log jump                last day vs the median of days 7..13
-//  10 log last day
-//  11 log visits
-//  12 fit R^2 of trend13
-//  13 coefficient of variation of the active days
-//  14 log platform drift (all games, second half vs first half)
-//  15..19 within-week percentile ranks of features 2,1,4,5,0 among the
-//         young eligible games (0 for games outside that pool)
-//  20 established median growth (week kind signal)
-//  21 established drift
-//  22 curvature of the log series
-//  23 longest non-decreasing run in the second half
-//  24 log growth of the last 3 days vs the 3 before them
-//  25 recent-days share of total visits
-//  26 max drawdown inside the second half, relative to its peak
-
-function baseFeatures(g: GameRec, logDrift: number): number[] {
-  const d = g.daily;
-  const v = g.visits;
-  const level = medianOf(d.slice(11));
-  const ys13 = d.slice(0, 13).map(log1p);
-  const trend13 = lineSlope(ys13);
-  const trend5 = lineSlope(d.slice(9).map(log1p));
-  const base = medianOf(d.slice(0, 7));
-  let lead0 = 0;
-  while (lead0 < 14 && d[lead0] === 0) lead0++;
-  const prevMed = medianOf(d.slice(6, 13));
-  const jump = d[13] / Math.max(prevMed, 1);
-  const logJump = Math.log(Math.max(jump, 0.05));
-  const bump = Math.exp(-(((logJump - Math.log(2.2)) ** 2) / (2 * 0.55 * 0.55)));
-  // R^2 of the trend13 fit
-  let my = 0;
-  for (const y of ys13) my += y;
-  my /= ys13.length;
-  let ssTot = 0;
-  let ssRes = 0;
-  for (let i = 0; i < ys13.length; i++) {
-    ssTot += (ys13[i] - my) ** 2;
-    ssRes += (ys13[i] - (my + trend13 * (i - 6))) ** 2;
-  }
-  const r2 = ssTot > 0 ? 1 - ssRes / ssTot : 0;
-  const active = d.filter((x) => x > 0);
-  let cv = 0;
-  if (active.length >= 3) {
-    let ma = 0;
-    for (const x of active) ma += x;
-    ma /= active.length;
-    let va = 0;
-    for (const x of active) va += (x - ma) ** 2;
-    cv = Math.sqrt(va / active.length) / ma;
-  }
-  const growth = Math.max(-3, Math.min(3, Math.log(Math.max(level / Math.max(base, 1), 0.05))));
-  return [
-    log1p(level),
-    trend13,
-    trend5,
-    growth,
-    g.favorites / Math.max(v, 1),
-    g.sess,
-    log1p(g.age),
-    lead0,
-    bump,
-    logJump,
-    log1p(d[13]),
-    log1p(v),
-    r2,
-    cv,
-    logDrift,
-  ];
-}
-
-function shapeFeatures(g: GameRec): number[] {
-  const d = g.daily;
-  const ys = d.map(log1p);
-  let curv = 0;
-  for (let i = 0; i + 2 < 14; i++) curv += ys[i + 2] - 2 * ys[i + 1] + ys[i];
-  curv /= 12;
-  let best = 0;
-  let run = 0;
-  for (let i = 7; i < 13; i++) {
-    if (d[i + 1] >= d[i]) {
-      run++;
-      if (run > best) best = run;
-    } else {
-      run = 0;
-    }
-  }
-  const last3 = (d[11] + d[12] + d[13]) / 3;
-  const prev3 = (d[8] + d[9] + d[10]) / 3;
-  const g3 = Math.log(Math.max(last3 / Math.max(prev3, 1), 0.05));
-  let total = 0;
-  for (const x of d) total += x;
-  const recentShare = (d[5] + d[6] + d[12] + d[13]) / Math.max(total, 1);
-  let peak = 0;
-  let dd = 0;
-  for (let i = 7; i < 14; i++) {
-    if (d[i] > peak) peak = d[i];
-    if (peak - d[i] > dd) dd = peak - d[i];
-  }
-  const drawdown = dd / Math.max(peak, 1);
-  return [curv, best, g3, recentShare, drawdown];
-}
-
-// Week-level signals from the established games (visits >= 25,000): in a
-// viral week the whole platform drifts up, in a dead week it sags.
-function weekStats(games: GameRec[]): { driftAll: number; estDrift: number; estMedGrowth: number } {
-  let firstAll = 0;
-  let secondAll = 0;
-  let firstEst = 0;
-  let secondEst = 0;
-  const growths: number[] = [];
-  for (const g of games) {
-    let a = 0;
-    let b = 0;
-    for (let j = 0; j < 7; j++) a += g.daily[j];
-    for (let j = 7; j < 14; j++) b += g.daily[j];
-    firstAll += a;
-    secondAll += b;
-    if (g.visits >= 25000) {
-      firstEst += a;
-      secondEst += b;
-      if (a > 0) growths.push(b / a);
-    }
-  }
-  const driftAll = secondAll / Math.max(firstAll, 1);
-  let estDrift = driftAll;
-  let estMedGrowth = 1;
-  if (growths.length > 0) {
-    estDrift = secondEst / Math.max(firstEst, 1);
-    estMedGrowth = upperMedian(growths);
-  }
-  return { driftAll, estDrift, estMedGrowth };
-}
-
-type WeekKind = "dead" | "quiet" | "normal" | "viral";
-
-function kindOfWeek(estMedGrowth: number): WeekKind {
-  if (estMedGrowth < 0.89) return "dead";
-  if (estMedGrowth < 0.99) return "quiet";
-  if (estMedGrowth < 1.1) return "normal";
-  return "viral";
-}
-
-// ---------- the fitted model ----------
-
-interface Tree {
-  leaf?: number;
+interface TreeNode {
+  v?: number;
   f?: number;
-  thr?: number;
-  l?: Tree;
-  r?: Tree;
+  b?: number;
+  l?: TreeNode;
+  r?: TreeNode;
 }
 
 interface Model {
-  base: number;
+  init: number;
   lr: number;
+  sigma: number;
   edges: number[][];
-  trees: Tree[];
-  survGlobal: { mu: number; sd: number };
-  survKind: Record<string, { mu: number; sd: number }>;
-  ehat: Record<string, number>;
+  trees: TreeNode[];
 }
 
-function loadModel(): Model {
-  const p = path.join(__dirname, "model.json");
-  return JSON.parse(fs.readFileSync(p, "utf8"));
+const W: number[] = [];
+const S: number[] = [0];
+for (let i = 1; i <= 10; i++) {
+  W.push(1 / Math.log2(i + 1));
+  S.push(S[i - 1] + W[i - 1]);
 }
+const LOG100K = Math.log(100000);
 
-function binIndex(edges: number[], v: number): number {
-  let b = 0;
-  while (b < edges.length && v > edges[b]) b++;
-  return b;
-}
-
-function treeValue(t: Tree, bins: number[]): number {
-  let node = t;
-  while (node.leaf === undefined) {
-    node = bins[node.f as number] <= (node.thr as number) ? (node.l as Tree) : (node.r as Tree);
-  }
-  return node.leaf as number;
-}
-
-function riserProb(model: Model, x: number[]): number {
-  const bins = x.map((v, f) => binIndex(model.edges[f], v));
-  let s = model.base;
-  for (const t of model.trees) s += model.lr * treeValue(t, bins);
-  const c = Math.max(-30, Math.min(30, s));
-  return 1 / (1 + Math.exp(-c));
-}
-
-// ---------- breakout probability ----------
-
-function survival(needM: number, mu: number, sd: number): number {
-  const z = (Math.log(Math.max(needM, 0.05)) - mu) / sd;
-  return 1 - normCdf(z);
-}
-
-function breakoutProb(model: Model, kind: WeekKind, pr: number, g: GameRec, level: number): number {
-  if (g.age > 90 || level <= 0) return 0;
-  const needM = (100000 - g.visits) / (30 * level);
-  const sg = survival(needM, model.survGlobal.mu, model.survGlobal.sd);
-  const sk = model.survKind[kind];
-  const sKind = sk ? survival(needM, sk.mu, sk.sd) : sg;
-  return pr * 0.5 * (sg + sKind);
-}
-
-// ---------- list-length choice ----------
-// Seeded Monte-Carlo: simulate each game's breakout from its probability,
-// score every prefix length with the contest formula, keep the best.
-
-class Lcg {
-  private s: number;
-  constructor(seed: number) {
-    this.s = seed >>> 0;
-  }
-  next(): number {
-    this.s = (1664525 * this.s + 1013904223) >>> 0;
-    return this.s / 4294967296;
-  }
-}
-
-const RANK_W: number[] = [];
-for (let i = 0; i < 10; i++) RANK_W.push(1 / Math.log2(i + 2));
-
-function choosePicks(ids: string[], ps: number[], samples = 400): string[] {
-  const rng = new Lcg(123456789);
-  const acc = new Array(11).fill(0);
-  const n = ps.length;
-  for (let s = 0; s < samples; s++) {
-    const hits = new Array(n);
-    let total = 0;
-    for (let i = 0; i < n; i++) {
-      hits[i] = rng.next() < ps[i] ? 1 : 0;
-      total += hits[i];
+function driftOf(games: Game[]): number {
+  const est: number[] = [];
+  for (const g of games) {
+    const dv = g.daily_visits;
+    if (g.visits >= 25000 && dv.length >= 14) {
+      const a = dv.slice(0, 7).reduce((s, v) => s + v, 0);
+      const b = dv.slice(7, 14).reduce((s, v) => s + v, 0);
+      if (a > 0) est.push(b / a);
     }
-    for (let k = 0; k <= 10; k++) {
-      let sc: number;
-      if (total === 0) {
-        sc = k === 0 ? 1 : 0;
-      } else if (k === 0) {
-        sc = 0;
-      } else {
-        let num = 0;
-        for (let i = 0; i < k; i++) if (hits[i]) num += RANK_W[i];
-        const m = Math.max(k, Math.min(total, 10));
-        let den = 0;
-        for (let i = 0; i < m; i++) den += RANK_W[i];
-        sc = num / den;
+  }
+  if (est.length === 0) return 1.0;
+  est.sort((x, y) => x - y);
+  return est[Math.floor(est.length / 2)];
+}
+
+function kindOf(drift: number): { name: string; lo: number; hi: number; target: number } {
+  if (drift < 0.89) return { name: 'dead', lo: 0, hi: 0, target: 0 };
+  if (drift < 0.985) return { name: 'quiet', lo: 2, hi: 4, target: 3 };
+  if (drift < 1.10) return { name: 'normal', lo: 4, hi: 8, target: 6 };
+  return { name: 'viral', lo: 11, hi: 18, target: 14.5 };
+}
+
+function slopeOf(dv: number[], lo: number, hi: number): [number, number] {
+  const seg = dv.slice(lo, hi);
+  const xs: number[] = [];
+  for (let i = 0; i < seg.length; i++) if (seg[i] > 0) xs.push(i);
+  if (xs.length < 3) return [0, 0];
+  const ys = xs.map((i) => Math.log(seg[i] + 1));
+  const xm = xs.reduce((s, v) => s + v, 0) / xs.length;
+  const ym = ys.reduce((s, v) => s + v, 0) / ys.length;
+  let den = 0;
+  let num = 0;
+  for (let t = 0; t < xs.length; t++) {
+    den += (xs[t] - xm) * (xs[t] - xm);
+    num += (xs[t] - xm) * (ys[t] - ym);
+  }
+  if (den === 0) return [0, 0];
+  const sl = num / den;
+  let ssRes = 0;
+  let ssTot = 0;
+  for (let t = 0; t < xs.length; t++) {
+    const pred = ym + sl * (xs[t] - xm);
+    ssRes += (ys[t] - pred) * (ys[t] - pred);
+    ssTot += (ys[t] - ym) * (ys[t] - ym);
+  }
+  const r2 = ssTot > 0 ? 1 - ssRes / ssTot : 0;
+  return [sl, r2];
+}
+
+function gameFeatures(g: Game, drift: number): number[] {
+  const dv = g.daily_visits;
+  const n = dv.length;
+  const visits = g.visits;
+  const m3 = dv.slice(-3).reduce((s, v) => s + v, 0) / Math.min(3, n);
+  const slopeRes = slopeOf(dv, 0, n);
+  const slope = slopeRes[0];
+  const r2 = slopeRes[1];
+  const slope7 = slopeOf(dv, Math.max(0, n - 7), n)[0];
+  const slopeF7 = n >= 10 ? slopeOf(dv, 0, 7)[0] : 0;
+  const tot = dv.reduce((s, v) => s + v, 0);
+  const nz = dv.filter((v) => v > 0).length;
+  let upCount = 0;
+  for (let i = 1; i < n; i++) if (dv[i] > dv[i - 1]) upCount++;
+  const up = upCount / Math.max(n - 1, 1);
+  const prev7 = n >= 8 ? dv.slice(n - 8, n - 1) : dv.slice(0, n - 1);
+  const medPrev = prev7.length
+    ? [...prev7].sort((a, b) => a - b)[Math.floor(prev7.length / 2)]
+    : 0;
+  const jump = dv[n - 1] / Math.max(medPrev, 1);
+  const proj = (r: number, D: number): number => {
+    const rr = Math.max(-0.05, Math.min(0.3, r));
+    let s = 0;
+    for (let t = 1; t <= 30; t++) s += m3 * Math.exp(rr * Math.min(t, D));
+    return Math.log(Math.max(visits + s, 1) / 100000);
+  };
+  const clampProj = (r: number, D: number) => Math.max(-4, Math.min(3, proj(r, D)));
+  const req = (100000 - visits) / 30 / Math.max(m3, 1);
+  return [
+    Math.log1p(m3),
+    Math.log1p(dv[n - 1]),
+    Math.max(-0.1, Math.min(0.4, slope)),
+    Math.max(-0.1, Math.min(0.4, slope7)),
+    slope7 - slopeF7,
+    r2,
+    up,
+    Math.log(visits + 1),
+    g.favorites / Math.max(visits, 1),
+    Math.min(g.avg_session_min, 40),
+    Math.log1p(g.days_since_release),
+    Math.max(-2, Math.min(6, Math.log(Math.max(req, 0.01)))),
+    clampProj(slope, 7),
+    clampProj(slope, 14),
+    clampProj(slope, 30),
+    clampProj(slope * 0.7, 14),
+    tot > 0 ? Math.max(...dv) / tot : 0,
+    Math.max(0, Math.min(30, jump)),
+    nz / n,
+    g.days_since_release <= 2 && nz <= 2 ? 1 : 0,
+    drift,
+    slope * Math.max(0, drift - 1) * 5,
+  ];
+}
+
+function binOf(edges: number[], x: number): number {
+  let lo = 0;
+  let hi = edges.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (edges[mid] <= x) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+function predict(model: Model, feats: number[]): number {
+  const bins = model.edges.map((e, j) => binOf(e, feats[j]));
+  let out = model.init;
+  for (const tree of model.trees) {
+    let node: TreeNode = tree;
+    while (node.v === undefined) {
+      node = bins[node.f!] <= node.b! ? node.l! : node.r!;
+    }
+    out += model.lr * node.v;
+  }
+  return out;
+}
+
+function erf(x: number): number {
+  const s = x < 0 ? -1 : 1;
+  const ax = Math.abs(x);
+  const t = 1 / (1 + 0.3275911 * ax);
+  const poly = t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 +
+    t * (-1.453152027 + t * 1.061405429))));
+  return s * (1 - poly * Math.exp(-ax * ax));
+}
+
+function normCdf(z: number): number {
+  return 0.5 * (1 + erf(z / Math.SQRT2));
+}
+
+function calibrate(p: number[], target: number): number[] {
+  if (target <= 0) return p.map(() => 0);
+  let loA = 1e-4;
+  let hiA = 1e4;
+  const apply = (a: number) => p.map((v) => (a * v) / (1 - v + a * v));
+  for (let i = 0; i < 60; i++) {
+    const a = Math.sqrt(loA * hiA);
+    const sum = apply(a).reduce((s, v) => s + v, 0);
+    if (sum < target) loA = a;
+    else hiA = a;
+  }
+  return apply(Math.sqrt(loA * hiA));
+}
+
+function pbDist(probs: number[], cap = 24): number[] {
+  const d = new Array(cap + 1).fill(0);
+  d[0] = 1;
+  for (const pr of probs) {
+    const nd = d.map((v) => v * (1 - pr));
+    for (let b = 1; b <= cap; b++) nd[b] += d[b - 1] * pr;
+    nd[cap] += d[cap] * pr;
+    for (let b = 0; b <= cap; b++) d[b] = nd[b];
+  }
+  return d;
+}
+
+function expectedScores(pSorted: number[], lo: number, hi: number): number[] {
+  const top = pSorted.slice(0, 10);
+  const rest = pSorted.slice(10);
+  const out: number[] = [];
+  for (let k = 0; k <= 10; k++) {
+    const picks = top.slice(0, k);
+    const others = k < 10 ? top.slice(k).concat(rest) : rest;
+    const rd = pbDist(others);
+    let totMass = 0;
+    let ev = 0;
+    const nMasks = 1 << k;
+    for (let mask = 0; mask < nMasks; mask++) {
+      let c = 0;
+      let wsum = 0;
+      let pm = 1;
+      for (let i = 0; i < k; i++) {
+        if (mask & (1 << i)) {
+          c++;
+          wsum += W[i];
+          pm *= picks[i];
+        } else {
+          pm *= 1 - picks[i];
+        }
       }
-      acc[k] += sc;
+      if (pm === 0) continue;
+      for (let b = 0; b < rd.length; b++) {
+        const B = c + b;
+        if (B < lo || B > hi) continue;
+        const pr = pm * rd[b];
+        if (pr === 0) continue;
+        totMass += pr;
+        if (B === 0) ev += pr * (k === 0 ? 1 : 0);
+        else ev += pr * (wsum / S[Math.max(k, Math.min(B, 10))]);
+      }
     }
+    out.push(totMass > 0 ? ev / totMass : 0);
   }
-  let bestK = 0;
-  for (let k = 1; k <= 10; k++) if (acc[k] > acc[bestK]) bestK = k;
-  return ids.slice(0, bestK);
+  return out;
 }
 
-// ---------- main ----------
-
-function solve(snapshot: any, model: Model): string[] {
-  const games: GameRec[] = (Array.isArray(snapshot?.games) ? snapshot.games : []).map(normaliseGame);
-  if (games.length === 0) return [];
-  const ws = weekStats(games);
-  const kind = kindOfWeek(ws.estMedGrowth);
-  if (kind === "dead") return [];
-  const logDrift = Math.log(Math.max(ws.driftAll, 1e-9));
-
-  const eligible = games.filter((g) => g.visits < 25000);
-  const feats = eligible.map((g) => baseFeatures(g, logDrift));
-  const levels = eligible.map((g) => medianOf(g.daily.slice(11)));
-
-  // within-week percentile ranks among young eligible games
-  const youngIdx: number[] = [];
-  eligible.forEach((g, i) => {
-    if (g.age <= 90 && levels[i] > 0) youngIdx.push(i);
+function rank(games: Game[], model: Model): string[] {
+  const drift = driftOf(games);
+  const kind = kindOf(drift);
+  if (kind.name === 'dead') return [];
+  const elig = games.filter((g) => g.visits < 25000);
+  if (elig.length === 0) return [];
+  let p = elig.map((g) => {
+    const mu = predict(model, gameFeatures(g, drift));
+    const v = 1 - normCdf((LOG100K - mu) / model.sigma);
+    return Math.min(0.999, Math.max(1e-6, v));
   });
-  const pct = new Map<number, number[]>();
-  const pctSrc = [2, 1, 4, 5, 0];
-  for (const fi of pctSrc) {
-    const sorted = [...youngIdx].sort((a, b) => feats[a][fi] - feats[b][fi]);
-    sorted.forEach((gi, rank) => {
-      if (!pct.has(gi)) pct.set(gi, [0, 0, 0, 0, 0]);
-    });
-    sorted.forEach((gi, rank) => {
-      const arr = pct.get(gi) as number[];
-      arr[pctSrc.indexOf(fi)] = sorted.length > 1 ? rank / (sorted.length - 1) : 0;
-    });
-  }
-
-  const scored: { id: string; p: number }[] = [];
-  eligible.forEach((g, i) => {
-    const p5 = pct.get(i) ?? [0, 0, 0, 0, 0];
-    const x = [...feats[i], ...p5, ws.estMedGrowth, ws.estDrift, ...shapeFeatures(g)];
-    const pr = riserProb(model, x);
-    const pb = breakoutProb(model, kind, pr, g, levels[i]);
-    scored.push({ id: g.id, p: pb });
-  });
-
-  let sum = 0;
-  for (const s of scored) sum += s.p;
-  if (sum <= 0) return [];
-  const target = model.ehat[kind] ?? 3;
-  const factor = target / sum;
-  for (const s of scored) s.p = Math.min(s.p * factor, 0.95);
-  scored.sort((a, b) => b.p - a.p || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-  return choosePicks(
-    scored.map((s) => s.id),
-    scored.map((s) => s.p),
-  );
+  p = calibrate(p, kind.target);
+  const order = elig.map((_, i) => i);
+  order.sort((a, b) => p[b] - p[a] || (elig[a].id < elig[b].id ? -1 : 1));
+  const pSorted = order.map((i) => p[i]);
+  const lo = Math.min(kind.lo, elig.length);
+  const hi = Math.min(kind.hi, elig.length);
+  const es = expectedScores(pSorted, lo, hi);
+  let k = 0;
+  for (let i = 1; i < es.length; i++) if (es[i] > es[k]) k = i;
+  return order.slice(0, k).map((i) => elig[i].id);
 }
 
 function main(): void {
-  const model = loadModel();
-  let inPath = process.argv[2];
-  let outPath = process.argv[3];
-  if (!inPath) {
-    const files = fs.readdirSync("/input").filter((f: string) => f.endsWith(".in"));
-    if (files.length === 0) return;
-    inPath = path.join("/input", files[0]);
-    outPath = path.join("/output", files[0].replace(/\.in$/, ".out"));
-  }
-  let text = fs.readFileSync(inPath as string, "utf8");
-  if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
-  const snapshot = JSON.parse(text);
-  const picks = solve(snapshot, model);
-  if (outPath) {
-    const dir = path.dirname(outPath);
-    if (dir && dir !== ".") fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(outPath, JSON.stringify({ ranked: picks }) + "\n");
-  }
+  const modelText = readFileSync(new URL('./model.json', import.meta.url), 'utf8');
+  const model: Model = JSON.parse(modelText);
+  const inDir = process.argv[2] || '/input';
+  const outDir = process.argv[3] || '/output';
+  const inFile = readdirSync(inDir).find((f) => f.endsWith('.in'));
+  if (!inFile) return;
+  const snap = JSON.parse(readFileSync(join(inDir, inFile), 'utf8'));
+  const games: Game[] = (snap.games || []).map((g: any) => ({
+    id: String(g.id),
+    visits: Number(g.visits) || 0,
+    favorites: Number(g.favorites) || 0,
+    avg_session_min: Number(g.avg_session_min) || 0,
+    days_since_release: Number(g.days_since_release) || 0,
+    daily_visits: Array.isArray(g.daily_visits) && g.daily_visits.length
+      ? g.daily_visits.map((v: any) => Number(v) || 0)
+      : [0],
+  }));
+  const picks = rank(games, model);
+  mkdirSync(outDir, { recursive: true });
+  const outName = inFile.replace(/\.in$/, '.out');
+  writeFileSync(join(outDir, outName), JSON.stringify({ ranked: picks }) + '\n');
 }
 
 main();
