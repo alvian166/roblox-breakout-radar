@@ -1,76 +1,67 @@
-[![make.fun · u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4?utm_source=github&utm_medium=readme&utm_campaign=u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
-[![rank](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/alvian166/roblox-breakout-radar/rank.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4?utm_source=github&utm_medium=readme&utm_campaign=u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
-[![reward](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/alvian166/roblox-breakout-radar/reward.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4?utm_source=github&utm_medium=readme&utm_campaign=u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
+# Undervisited Radar — Roblox Breakout Ranker
 
-# Undervisited Radar — Rank the Next Roblox Breakout (v2)
+`main.ts` reads one snapshot of Roblox game records from `/input/<id>.in`
+and writes a ranked shortlist of at most 10 eligible games (total visits
+under 25,000) to `/output/<id>.out` — the ones it judges most likely to
+reach 100,000 total visits within 30 days of the snapshot. It runs on
+Node.js 22 with no dependencies, no network, and is fully deterministic.
 
-An entry for the make.fun bounty **"Undervisited Radar: Rank the Next
-Roblox Breakout"** (u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4).
-The program (`main.ts`, with fitted weights in `model.json`) reads one
-snapshot of Roblox game records per test from `/input/<id>.in` and
-writes a ranked shortlist of at most 10 game ids to `/output/<id>.out`:
-the games under 25,000 visits it expects to pass 100,000 visits within
-the 30 days after the snapshot, likeliest first.
+## How it works
 
-## What changed in v2
+The design comes from studying the 12 public practice snapshots and their
+known outcomes:
 
-Version 1 ranked games with a single gradient-boosted classifier, a
-hard platform-drift gate for dead weeks, and an analytic pick-count
-rule. Version 2 keeps the boosted-trees core but rebuilds everything
-around it:
+1. **Growth is multiplicative, and most games are flat.** For most games,
+   the average daily visits over the following month land near their
+   current level (a multiplier around 0.8). A small class of "risers"
+   instead multiplies its daily level several-fold (typically 4x or more).
+   A breakout is almost always a riser whose starting level is high enough
+   for that multiplier to carry it past 100,000.
 
-- **Two-model probability blend.** Each eligible game is scored by an
-  equal blend of (a) a logistic gradient-boosted ensemble (2 seeds ×
-  200 depth-4 trees) trained on the breakout label, and (b) a
-  regression ensemble (2 seeds × 250 depth-3 trees) trained on
-  log(final visits), converted into a crossing probability through the
-  fitted residual spread (σ ≈ 0.45 in log space, from 5-fold
-  cross-fitting). The regression half uses the full outcome
-  information of every training game, not just the 68 binary
-  breakouts.
-- **Richer, simulator-aware features (37).** Recent level and pace
-  toward the 100k line; log-linear growth slopes over 14 days, 7 days,
-  the last 5 days and the first half (plus acceleration); growth
-  consistency (fraction of up days); duration-aware projections —
-  growth continuing 7, 14 or 21 days and then going flat, the shape
-  the simulator's "grows for how long" behaviour takes; staying power
-  (favorites ratio, favorites per day, session length and their
-  product); spike shape (peak over median, peak share, last day over
-  median); age and new-launch flag; and the week's platform drift
-  measured three ways.
-- **Kind-aware Monte-Carlo pick policy.** Instead of a hard drift
-  gate, the policy simulates the contest's rank-weighted score
-  directly, the way the snapshots are actually made: it draws the
-  kind of week (dead / quiet / normal / viral) from a Gaussian
-  naive-Bayes posterior over the platform drift — the simulator only
-  keeps weeks whose breakout count lands in the kind's range (0,
-  2–4, 4–8, 11–18) — then draws that many breakouts by successive
-  weighted sampling from the model probabilities, and scores every
-  list length 0–10 over 3,000 fixed-seed draws. The empty list
-  competes on equal footing: in a week read as dead it wins on the
-  maths alone, and in a quiet week the guaranteed 2–4 breakouts keep
-  it from winning. Pick counts adapt the same way (about 3 in quiet
-  weeks, a full 10 in viral weeks).
+2. **A boosted-tree ensemble spots the risers.** Each game is described by
+   27 features: its recent level (a median, so one-day spikes cannot fake
+   it), short- and long-window growth trends, the fit quality of that
+   trend, a guarded last-day-jump signal (a jump of about 2x is healthy,
+   a 20x jump is a fading spike), favourites share and session length as
+   staying-power proxies, trajectory shape (curvature, longest rising
+   run, late-window acceleration, drawdown), the game's percentile ranks
+   inside its own week, and two week-level drift signals. A gradient-
+   boosted ensemble of small trees, fitted offline on the practice
+   snapshots, turns those features into a riser probability. The fitted
+   trees and bin edges ship as data in `model.json`.
+
+3. **A multiplier model turns riser odds into breakout odds.** Conditional
+   on being a riser, the 30-day growth multiplier is roughly log-normal.
+   A game breaks out when its multiplier exceeds what it needs —
+   (100,000 − visits) / (30 × current level) — so the breakout probability
+   is the riser probability times that log-normal's survival at the needed
+   multiplier, averaged between a global fit and a fit for the week's kind.
+
+4. **The week itself is classified first.** The median growth of the
+   established games (25,000+ visits) separates the four kinds of week
+   cleanly: dead weeks sag (median growth below ~0.89), quiet weeks dip,
+   normal weeks sit near 1.0, and viral weeks lift the whole platform.
+   Dead weeks get an empty list (the only way to score on them). Otherwise
+   the probabilities are rescaled so they sum to the expected breakout
+   count for that kind of week (about 3 / 6 / 14.5).
+
+5. **The list length is chosen by expected score.** A seeded Monte-Carlo
+   simulates each candidate's breakout from its probability, scores every
+   prefix length with the contest's discounted-gain formula, and keeps
+   the length with the best expected score. Quiet weeks therefore get
+   short, careful lists; viral weeks get the full ten.
+
+Older games are hard-gated: in all practice data no game released more
+than 90 days before the snapshot ever broke out, so those get probability
+zero, as do games with no visits in their last three days.
 
 ## Validation
 
-Leave-one-week-out cross-validation on the twelve practice snapshots
-(each week scored by a model fitted on the other eleven, through the
-full shipped policy): **mean contest score 0.716, worst week 0.390,
-11 of 12 weeks at or above the 0.4 bar, 8 of 12 at or above 0.6** —
-including a perfect 1.0 (empty list) on all three no-breakout weeks.
-
-On the thirteen public examples with the official checker the fitted
-program passes all 13 (the brief's example scores 1.0, naming g114
-alone; the practice snapshots score 0.70–1.0 in-sample). Two
-consecutive runs write byte-identical answers — the only randomness
-is a fixed-seed PRNG inside the policy — and a full pass over all
-thirteen examples takes about 0.6 s locally, far inside the 2 s
-per-case cap.
-
-## Layout
-
-- `main.ts` — the program: feature extraction, model inference, the
-  kind-aware Monte-Carlo policy, and the file driver.
-- `model.json` — the fitted ensembles, residual spread and week-kind
-  parameters, as plain data.
+- Leave-one-week-out cross-validation over the 12 practice snapshots
+  (the whole pipeline refitted on 11, scored on the held-out week):
+  mean score 0.69, worst week 0.39, and an empty list — a perfect score —
+  on every no-breakout week.
+- The official kit checker passes all 13 public examples, including the
+  brief's own example at a perfect score.
+- Two runs on the same input produce byte-identical output; a full-size
+  snapshot processes in about 0.2 s, far inside the 2 s cap.
