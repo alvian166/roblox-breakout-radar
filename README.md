@@ -24,9 +24,10 @@ around it:
   200 depth-4 trees) trained on the breakout label, and (b) a
   regression ensemble (2 seeds × 250 depth-3 trees) trained on
   log(final visits), converted into a crossing probability through the
-  fitted residual spread (σ ≈ 0.36 in log space). The regression half
-  uses the full outcome information of every training game, not just
-  the 68 binary breakouts.
+  fitted residual spread (σ ≈ 0.45 in log space, from 5-fold
+  cross-fitting). The regression half uses the full outcome
+  information of every training game, not just the 68 binary
+  breakouts.
 - **Richer, simulator-aware features (37).** Recent level and pace
   toward the 100k line; log-linear growth slopes over 14 days, 7 days,
   the last 5 days and the first half (plus acceleration); growth
@@ -48,25 +49,24 @@ around it:
   list length 0–10 over 3,000 fixed-seed draws. The empty list
   competes on equal footing: in a week read as dead it wins on the
   maths alone, and in a quiet week the guaranteed 2–4 breakouts keep
-  it from winning. Pick counts adapt the same way (3 in quiet weeks,
-  a full 10 in viral weeks).
+  it from winning. Pick counts adapt the same way (about 3 in quiet
+  weeks, a full 10 in viral weeks).
 
 ## Validation
 
 Leave-one-week-out cross-validation on the twelve practice snapshots
 (each week scored by a model fitted on the other eleven, through the
-full shipped policy): **mean contest score 0.729, worst week 0.469,
-all 12 weeks at or above the 0.4 bar, 8 of 12 at or above 0.6** —
+full shipped policy): **mean contest score 0.716, worst week 0.390,
+11 of 12 weeks at or above the 0.4 bar, 8 of 12 at or above 0.6** —
 including a perfect 1.0 (empty list) on all three no-breakout weeks.
-For scale, a naive top-10-by-growth-slope ranking averages 0.08 on
-the same weeks and a top-10-by-recent-volume ranking 0.04.
 
 On the thirteen public examples with the official checker the fitted
 program passes all 13 (the brief's example scores 1.0, naming g114
-alone; the practice snapshots score 0.72–1.0). Two consecutive runs
-write byte-identical answers — the only randomness is a fixed-seed
-PRNG inside the policy — and a full pass over all thirteen examples
-takes about 0.6 s locally, far inside the 2 s per-case cap.
+alone; the practice snapshots score 0.70–1.0 in-sample). Two
+consecutive runs write byte-identical answers — the only randomness
+is a fixed-seed PRNG inside the policy — and a full pass over all
+thirteen examples takes about 0.6 s locally, far inside the 2 s
+per-case cap.
 
 ## Layout
 
